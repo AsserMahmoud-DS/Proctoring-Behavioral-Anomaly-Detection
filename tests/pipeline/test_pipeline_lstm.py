@@ -1,10 +1,15 @@
 """Pipeline-level regression tests for the LSTM sequence data path."""
 
+import json
+from pathlib import Path
+
+import joblib
 import numpy as np
 import pandas as pd
 
 import cheatdetect.pipeline.train as tr
 from cheatdetect.config import ExperimentConfig
+from cheatdetect.pipeline import evaluate_test, serialize_model
 
 
 def _write_session(path, seed, cheating_window=None):
@@ -36,22 +41,15 @@ def _write_session(path, seed, cheating_window=None):
 def _patch_paths(monkeypatch, base):
     for name, value in {
         "PROCESSED_DIR": base / "processed",
-        "MODELS_DIR": base / "models",
-        "REPORTS_DIR": base / "reports",
-        "EDA_DIR": base / "reports" / "eda",
-        "VAL_DIR": base / "reports" / "val",
-        "TEST_DIR": base / "reports" / "test",
         "TRAIN_NORMAL_PATH": base / "processed" / "train_normal.pkl",
         "VAL_NORMAL_PATH": base / "processed" / "val_normal.pkl",
         "VAL_MIXED_PATH": base / "processed" / "val_mixed.pkl",
-        "TEST_MIXED_PATH": base / "processed" / "test_mixed.pkl",
         "SPLIT_INFO_PATH": base / "processed" / "split_info.json",
         "TRAIN_AUGMENTED_PATH": base / "processed" / "train_augmented.pkl",
         "FEATURE_LISTS_PATH": base / "processed" / "feature_lists.json",
         "LSTM_TRAIN_PATH": base / "processed" / "lstm_train.npz",
         "LSTM_VAL_PATH": base / "processed" / "lstm_val.npz",
         "LSTM_ES_PATH": base / "processed" / "lstm_es.npz",
-        "LSTM_TEST_PATH": base / "processed" / "lstm_test.npz",
     }.items():
         monkeypatch.setattr(tr, name, value)
 
@@ -96,13 +94,10 @@ def test_lstm_sequences_align_with_flat_pipeline(tmp_path, monkeypatch):
 
     assert lstm["X_train"].shape[1] == 4  # (20 - 5) // 5 + 1
     assert lstm["X_val"].shape[0] == len(data["y_val"])
-    assert lstm["X_test"].shape[0] == len(data["y_test"])
 
     # Alignment of labels is the core invariant.
     assert np.array_equal(lstm["y_val"], data["y_val"])
-    assert np.array_equal(lstm["y_test"], data["y_test"])
     assert data["y_val"].sum() > 0
-    assert data["y_test"].sum() > 0
 
     # Early-stopping set = held-out pure-normal sequences (all-zero labels).
     assert lstm["X_es"].shape[0] > 0
@@ -119,8 +114,11 @@ def test_train_pipeline_with_lstm_end_to_end(tmp_path, monkeypatch):
     _setup_dataset(tmp_path, monkeypatch)
     ensemble_search = tr.ensemble_grid_search
     calibrated = []
+    validation_features = None
 
     def capture_ensemble(if_detector, ocsvm_detector, X_val, y_val, weights, *, X_ref):
+        nonlocal validation_features
+        validation_features = X_val
         assert len(X_ref) == 11
         assert len(X_ref) < len(X_val)
         ensemble, results = ensemble_search(
@@ -167,11 +165,41 @@ def test_train_pipeline_with_lstm_end_to_end(tmp_path, monkeypatch):
         lstm_patience=1,
     )
 
-    results = tr.train_pipeline(config)
+    held_out = set(tr._split_sessions(config)["mixed_test"])
+    reads = []
+    read_csv = pd.read_csv
 
-    assert "LSTM-AE" in results["metrics_df"].index
+    def record_read(path, *args, **kwargs):
+        reads.append(Path(path))
+        return read_csv(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(pd, "read_csv", record_read)
+        results = tr.train_pipeline(config)
+
+    assert reads
+    assert held_out.isdisjoint(reads)
+
+    assert "LSTM-AE" in results["val_metrics_df"].index
     assert results["best_name"] in {"IF", "OCSVM", "Ensemble"}
     assert results["lstm_grid_results"] is not None
     assert len(calibrated) == 1
     assert "LSTM-AE" in results["val_scores"]
-    assert (tmp_path / "models" / "best_model.joblib").exists()
+
+    bundle = tmp_path / "candidate"
+    serialize_model(results["best_detector"], results["model_config"], bundle)
+    saved = json.loads((bundle / "model_config.json").read_text())
+    assert "pr_auc_test" not in saved
+
+    assert validation_features is not None
+    restored = joblib.load(bundle / "best_model.joblib")
+    np.testing.assert_allclose(
+        restored.decision_function(validation_features),
+        results["val_scores"][results["best_name"]],
+    )
+
+    test_result = evaluate_test(bundle, results["split"]["mixed_test"])
+    assert test_result["model"] == results["best_name"]
+    assert test_result["threshold"] == results["best_threshold"]
+    assert test_result["tp"] + test_result["fn"] > 0
+    assert test_result["tn"] + test_result["fp"] > 0
