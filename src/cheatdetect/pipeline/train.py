@@ -1,41 +1,27 @@
-"""End-to-end training orchestration.
-
-``train_pipeline`` runs the full experiment: session split, feature
-extraction (with caching), augmentation, feature selection, model grid
-search, threshold tuning, and final evaluation — then serializes the best
-detector plus an inference-ready config.
-"""
+"""Prepare training and validation data, select detectors, and tune thresholds."""
 
 import json
 import logging
 from pathlib import Path
 
-import joblib
 import numpy as np
 import pandas as pd
 from sklearn.metrics import roc_auc_score
 from sklearn.model_selection import train_test_split
 
 from cheatdetect.config import (
-    EDA_DIR,
     FEATURE_LISTS_PATH,
     LSTM_ES_PATH,
-    LSTM_TEST_PATH,
     LSTM_TRAIN_PATH,
     LSTM_VAL_PATH,
-    MODELS_DIR,
     MIXED_DIR,
     NORMAL_DIR,
     PROCESSED_DIR,
     SPLIT_INFO_PATH,
-    TEST_DIR,
-    TEST_MIXED_PATH,
     TRAIN_AUGMENTED_PATH,
     TRAIN_NORMAL_PATH,
-    VAL_DIR,
     VAL_MIXED_PATH,
     VAL_NORMAL_PATH,
-    REPORTS_DIR,
     ExperimentConfig,
 )
 from cheatdetect.data import (
@@ -59,11 +45,6 @@ from cheatdetect.models.base import validate_selection_labels
 from cheatdetect.models.ensemble import grid_search as ensemble_grid_search
 
 logger = logging.getLogger(__name__)
-
-
-def _ensure_directories() -> None:
-    for d in (PROCESSED_DIR, MODELS_DIR, REPORTS_DIR, EDA_DIR, VAL_DIR, TEST_DIR):
-        d.mkdir(parents=True, exist_ok=True)
 
 
 def _split_sessions(config: ExperimentConfig) -> dict:
@@ -159,7 +140,6 @@ def _build_matrices(
     df_train_normal: pd.DataFrame,
     df_val_normal: pd.DataFrame,
     df_val_mixed: pd.DataFrame,
-    df_test_mixed: pd.DataFrame,
     config: ExperimentConfig,
 ) -> dict:
     """Select and clean already-merged features into model-ready matrices.
@@ -183,10 +163,6 @@ def _build_matrices(
     X_val_mixed = X_val_mixed[features_to_keep]
     y_val_mixed = df_val_mixed["is_cheating"].values
 
-    X_test, _ = clean_features(df_test_mixed)
-    X_test = X_test[features_to_keep]
-    y_test = df_test_mixed["is_cheating"].values
-
     # Combine validation sets (normal + mixed) for model selection
     X_val = pd.concat([X_val_normal, X_val_mixed], ignore_index=True)
     y_val = np.concatenate([np.zeros(len(X_val_normal)), y_val_mixed])
@@ -205,43 +181,8 @@ def _build_matrices(
         "X_val_normal": X_val_normal,
         "X_val": X_val,
         "y_val": y_val,
-        "X_test": X_test,
-        "y_test": y_test,
         "features_to_keep": features_to_keep,
     }
-
-
-def _serialize_model(
-    best_detector,
-    best_name: str,
-    best_threshold: float,
-    features_to_keep: list[str],
-    skewed_features: list[str],
-    config: ExperimentConfig,
-    pr_auc_test: float,
-    *,
-    selection_metric: str,
-    selection_score_val: float,
-) -> None:
-    """Persist the best detector and the inference-ready config."""
-    MODELS_DIR.mkdir(parents=True, exist_ok=True)
-    joblib.dump(best_detector, MODELS_DIR / "best_model.joblib")
-
-    model_config = {
-        "model": best_name,
-        "features_to_keep": features_to_keep,
-        "skewed_features": skewed_features,
-        "threshold": float(best_threshold),
-        "chunk_size": config.chunk_size,
-        "step_size": config.step_size,
-        "cheating_threshold": config.cheating_threshold,
-        "pr_auc_test": pr_auc_test,
-        "selection_metric": selection_metric,
-        "selection_score_val": float(selection_score_val),
-        "random_state": config.random_state,
-    }
-    with open(MODELS_DIR / "model_config.json", "w") as f:
-        json.dump(model_config, f, indent=2)
 
 
 def prepare_data(config: ExperimentConfig) -> dict:
@@ -256,17 +197,14 @@ def prepare_data(config: ExperimentConfig) -> dict:
 
     Returns:
         Dict with the processed DataFrames (post-merge), the session split,
-        and the model-ready matrices (``X_train``, ``X_val_normal``, ``X_val``, ``y_val``,
-        ``X_test``, ``y_test``, ``features_to_keep``).
+        and the model-ready training and validation matrices. Only the paths
+        for the held-out sessions are recorded.
     """
-    _ensure_directories()
-
     split = _split_sessions(config)
 
     df_train_normal = _load_or_process(split["normal_train"], TRAIN_NORMAL_PATH, config)
     df_val_normal = _load_or_process(split["normal_val"], VAL_NORMAL_PATH, config)
     df_val_mixed = _load_or_process(split["mixed_val"], VAL_MIXED_PATH, config)
-    df_test_mixed = _load_or_process(split["mixed_test"], TEST_MIXED_PATH, config)
 
     if config.aug_enabled:
         df_train_normal = _augment_train_normal(
@@ -277,17 +215,15 @@ def prepare_data(config: ExperimentConfig) -> dict:
     df_train_normal = merge_window_switch_events(df_train_normal)
     df_val_normal = merge_window_switch_events(df_val_normal)
     df_val_mixed = merge_window_switch_events(df_val_mixed)
-    df_test_mixed = merge_window_switch_events(df_test_mixed)
 
     matrices = _build_matrices(
-        df_train_normal, df_val_normal, df_val_mixed, df_test_mixed, config
+        df_train_normal, df_val_normal, df_val_mixed, config
     )
 
     return {
         "df_train_normal": df_train_normal,
         "df_val_normal": df_val_normal,
         "df_val_mixed": df_val_mixed,
-        "df_test_mixed": df_test_mixed,
         "split": split,
         **matrices,
     }
@@ -323,19 +259,17 @@ def prepare_lstm_data(
         features_to_keep: Curated feature list from the flat pipeline.
 
     Returns:
-        Dict with aligned ``X_train``, ``X_val``, ``X_test`` (3D arrays),
+        Dict with aligned ``X_train``, ``X_val``, ``X_es`` (3D arrays),
         their labels, the feature names, and the sequence length.
     """
     split = data["split"]
-    # Key by full path: normal and mixed directories may contain files with
-    # identical basenames, so a basename-keyed dict would collide.
     sessions_clean: dict[Path, pd.DataFrame] = {}
-    for directory in (NORMAL_DIR, MIXED_DIR):
-        for path in sorted(directory.glob("*.csv")):
-            sessions_clean[path] = clean_session_data(load_single_session(path))
 
     def ordered(files: list[Path]) -> list[pd.DataFrame]:
-        return [sessions_clean[f] for f in files if f in sessions_clean]
+        for path in files:
+            if path not in sessions_clean:
+                sessions_clean[path] = clean_session_data(load_single_session(path))
+        return [sessions_clean[path] for path in files]
 
     def geometry() -> dict:
         return {
@@ -391,19 +325,11 @@ def prepare_lstm_data(
             **geometry(),
         )
 
-    def build_test() -> tuple[np.ndarray, np.ndarray, list[str]]:
-        return extract_sequences_from_sessions(
-            ordered(split["mixed_test"]),
-            cheating_threshold=config.cheating_threshold,
-            **geometry(),
-        )
-
     X_train, y_train, raw_names = _load_or_build_sequences(
         LSTM_TRAIN_PATH, build_train
     )
     X_val, y_val, _ = _load_or_build_sequences(LSTM_VAL_PATH, build_val)
     X_es, y_es, _ = _load_or_build_sequences(LSTM_ES_PATH, build_es)
-    X_test, y_test, _ = _load_or_build_sequences(LSTM_TEST_PATH, build_test)
 
     return {
         "X_train": align_sequence_features(X_train, raw_names, features_to_keep),
@@ -412,8 +338,6 @@ def prepare_lstm_data(
         "y_val": y_val,
         "X_es": align_sequence_features(X_es, raw_names, features_to_keep),
         "y_es": y_es,
-        "X_test": align_sequence_features(X_test, raw_names, features_to_keep),
-        "y_test": y_test,
         "feature_names": features_to_keep,
         "seq_len": sequence_length(
             config.chunk_size, config.lstm_sub_chunk, config.lstm_sub_step
@@ -446,8 +370,8 @@ def _run_lstm(
     config: ExperimentConfig,
     data: dict,
     features_to_keep: list[str],
-) -> tuple[np.ndarray, np.ndarray, pd.DataFrame]:
-    """Train the research-only LSTM AE and return its val/test scores.
+) -> tuple[np.ndarray, pd.DataFrame]:
+    """Train the research-only LSTM AE and return its validation scores.
 
     The detector is imported lazily so importing the pipeline does not
     require torch (a dev-only dependency).
@@ -458,8 +382,6 @@ def _run_lstm(
     X_train = lstm_data["X_train"]
     X_val = lstm_data["X_val"]
     y_val = lstm_data["y_val"]
-    X_test = lstm_data["X_test"]
-    y_test = lstm_data["y_test"]
     X_es = _resolve_lstm_es(config, lstm_data)
 
     # The LSTM samples must map 1:1 onto the flat chunks for a fair comparison.
@@ -468,14 +390,6 @@ def _run_lstm(
             "LSTM validation labels are not aligned with the flat pipeline; "
             "the sequence extraction order/count drifted."
         )
-    if len(y_test) != len(data["y_test"]) or not np.array_equal(
-        y_test, data["y_test"]
-    ):
-        raise ValueError(
-            "LSTM test labels are not aligned with the flat pipeline; "
-            "the sequence extraction order/count drifted."
-        )
-
     best_detector, grid_results = LSTMAutoencoderDetector.grid_search(
         X_train,
         X_val,
@@ -499,31 +413,16 @@ def _run_lstm(
         random_state=config.random_state,
     )
 
-    return (
-        best_detector.decision_function(X_val),
-        best_detector.decision_function(X_test),
-        grid_results,
-    )
+    return best_detector.decision_function(X_val), grid_results
 
 
 def train_pipeline(config: ExperimentConfig) -> dict:
-    """Run the full experiment and return the results dict.
-
-    Args:
-        config: Frozen hyperparameter configuration for the run.
-
-    Returns:
-        Dict with the best detector, its name/threshold, per-model test
-        results, a summary metrics DataFrame, the feature lists, and the
-        validation scores/labels for plotting.
-    """
+    """Select and return a fitted detector and validation results."""
     data = prepare_data(config)
     X_train = data["X_train"]
     X_val = data["X_val"]
     y_val = data["y_val"]
     validate_selection_labels(y_val)
-    X_test = data["X_test"]
-    y_test = data["y_test"]
     features_to_keep = data["features_to_keep"]
 
     # ---- Modeling ---------------------------------------------------------
@@ -583,41 +482,30 @@ def train_pipeline(config: ExperimentConfig) -> dict:
     best_detector = detectors[best_name]
     best_threshold = thresholds[best_name]
 
-    # ---- Evaluation -------------------------------------------------------
-    flat_test_results = [
-        evaluate_model(name, det.decision_function(X_test), thresholds[name], y_test)
-        for name, det in detectors.items()
-    ]
-
-    _serialize_model(
-        best_detector,
-        best_name,
-        best_threshold,
-        features_to_keep,
-        skewed_features,
-        config,
-        next(result["pr_auc"] for result in flat_test_results if result["model"] == best_name),
-        selection_metric=selection_metric,
-        selection_score_val=selection_scores[best_name],
-    )
-
-    # Research-only LSTM comparison — surfaced in the table/plots but never
-    # eligible to be the serialized production model.
-    test_results = list(flat_test_results)
     lstm_grid_results = None
     if config.lstm_enabled:
-        lstm_val_scores, lstm_test_scores, lstm_grid_results = _run_lstm(
-            config, data, features_to_keep
-        )
-        lstm_threshold = tune_threshold(
+        lstm_val_scores, lstm_grid_results = _run_lstm(config, data, features_to_keep)
+        thresholds["LSTM-AE"] = tune_threshold(
             lstm_val_scores, y_val, precision_floor=config.precision_floor
         )["threshold"]
         val_scores["LSTM-AE"] = lstm_val_scores
-        test_results.append(
-            evaluate_model("LSTM-AE", lstm_test_scores, lstm_threshold, y_test)
-        )
 
-    metrics_df = compare_models(test_results)
+    val_results = [
+        evaluate_model(name, scores, thresholds[name], y_val)
+        for name, scores in val_scores.items()
+    ]
+    model_config = {
+        "model": best_name,
+        "features_to_keep": features_to_keep,
+        "skewed_features": skewed_features,
+        "threshold": float(best_threshold),
+        "chunk_size": config.chunk_size,
+        "step_size": config.step_size,
+        "cheating_threshold": config.cheating_threshold,
+        "selection_metric": selection_metric,
+        "selection_score_val": float(selection_scores[best_name]),
+        "random_state": config.random_state,
+    }
 
     logger.info("Training complete. Best model: %s", best_name)
     return {
@@ -626,13 +514,14 @@ def train_pipeline(config: ExperimentConfig) -> dict:
         "best_threshold": best_threshold,
         "selection_metric": selection_metric,
         "selection_score_val": selection_scores[best_name],
-        "test_results": test_results,
-        "metrics_df": metrics_df,
+        "model_config": model_config,
+        "split": data["split"],
+        "val_results": val_results,
+        "val_metrics_df": compare_models(val_results),
         "features_to_keep": features_to_keep,
         "skewed_features": skewed_features,
         "val_scores": val_scores,
         "y_val": y_val,
-        "y_test": y_test,
         "if_grid_results": if_results,
         "ocsvm_grid_results": ocsvm_results,
         "ensemble_grid_results": ensemble_results,

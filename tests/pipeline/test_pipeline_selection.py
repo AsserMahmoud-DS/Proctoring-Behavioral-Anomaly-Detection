@@ -1,8 +1,5 @@
 """Ensure validation locks the deployable winner before test evaluation."""
 
-import json
-
-import joblib
 import numpy as np
 import pandas as pd
 import pytest
@@ -17,11 +14,9 @@ from cheatdetect.models.base import AnomalyDetector
 class ScoredDetector(AnomalyDetector):
     """Return fixed scores for synthetic samples without model training."""
 
-    def __init__(self, name, validation_scores, test_scores):
-        self.name = name
+    def __init__(self, validation_scores):
         self.scores = dict(zip(range(5), range(5), strict=True))
         self.scores.update(zip(range(10, 10 + len(validation_scores)), validation_scores, strict=True))
-        self.scores.update(zip(range(20, 24), test_scores, strict=True))
 
     def fit(self, X):
         raise AssertionError("Selected detectors must not be retrained")
@@ -38,24 +33,21 @@ class ScoredDetector(AnomalyDetector):
         ([1, 2, 3, 4, 0, 5], [0, 1, 2, 5, 3, 4], [0, 0, 0, 0, 1, 1], "OCSVM"),
     ],
 )
-@pytest.mark.parametrize("test_labels", [[0, 0, 1, 1], [1, 1, 0, 0]])
 def test_winner_uses_validation_and_excludes_lstm(
-    tmp_path, monkeypatch, if_validation, svm_validation, validation_labels,
-    expected_winner, test_labels,
+    monkeypatch, if_validation, svm_validation, validation_labels,
+    expected_winner,
 ):
     data = {
         "X_train": pd.DataFrame({"sample": range(5)}),
         "X_val_normal": pd.DataFrame({"sample": range(5)}),
         "X_val": pd.DataFrame({"sample": range(10, 10 + len(validation_labels))}),
         "y_val": np.array(validation_labels),
-        "X_test": pd.DataFrame({"sample": range(20, 24)}),
-        "y_test": np.array(test_labels),
+        "split": {},
         "features_to_keep": ["sample"],
     }
-    if_detector = ScoredDetector("IF", if_validation, [0, 1, 3, 4])
-    ocsvm_detector = ScoredDetector("OCSVM", svm_validation, [10, 10, 0, 0])
+    if_detector = ScoredDetector(if_validation)
+    ocsvm_detector = ScoredDetector(svm_validation)
     monkeypatch.setattr(tr, "prepare_data", lambda config: data)
-    monkeypatch.setattr(tr, "MODELS_DIR", tmp_path)
 
     def selected(detector):
         def search(X_train, X_val, y_val, *args, **kwargs):
@@ -78,18 +70,16 @@ def test_winner_uses_validation_and_excludes_lstm(
     monkeypatch.setattr(tr, "roc_auc_score", validation_metric)
     evaluate = tr.evaluate_model
 
-    def evaluate_after_selection(name, scores, threshold, y_true):
+    def evaluate_validation(name, scores, threshold, y_true):
         assert len(selection_calls) == 3
-        assert y_true is data["y_test"]
+        assert y_true is data["y_val"]
         return evaluate(name, scores, threshold, y_true)
 
-    monkeypatch.setattr(tr, "evaluate_model", evaluate_after_selection)
+    monkeypatch.setattr(tr, "evaluate_model", evaluate_validation)
 
     def research_lstm(config, prepared, features):
         assert prepared is data
-        saved = json.loads((tmp_path / "model_config.json").read_text())
-        assert saved["model"] == expected_winner
-        return data["y_val"].astype(float), data["y_test"].astype(float), pd.DataFrame()
+        return data["y_val"].astype(float), pd.DataFrame()
 
     monkeypatch.setattr(tr, "_run_lstm", research_lstm)
     results = tr.train_pipeline(ExperimentConfig(lstm_enabled=True, ensemble_weights=(0.5,)))
@@ -100,15 +90,9 @@ def test_winner_uses_validation_and_excludes_lstm(
         data["y_val"], results["val_scores"][expected_winner]
     )
     assert results["selection_score_val"] == pytest.approx(expected_score)
-    saved = json.loads((tmp_path / "model_config.json").read_text())
-    assert saved["model"] == expected_winner
-    assert saved["selection_metric"] == "roc_auc"
-    assert saved["selection_score_val"] == pytest.approx(expected_score)
-    assert InferenceConfig(**saved).model == expected_winner
-    assert saved["pr_auc_test"] == pytest.approx(
-        results["metrics_df"].loc[expected_winner, "pr_auc"]
-    )
-    assert "LSTM-AE" in results["metrics_df"].index
+    assert InferenceConfig(**results["model_config"]).model == expected_winner
+    assert results["val_metrics_df"].loc[expected_winner, "roc_auc"] == pytest.approx(expected_score)
+    assert "LSTM-AE" in results["val_metrics_df"].index
     assert "LSTM-AE" in results["val_scores"]
     if expected_winner == "IF":
         assert results["best_detector"] is if_detector
@@ -121,10 +105,3 @@ def test_winner_uses_validation_and_excludes_lstm(
         assert average_precision_score(data["y_val"], results["val_scores"]["IF"]) > average_precision_score(
             data["y_val"], results["val_scores"]["OCSVM"]
         )
-    if expected_winner != "IF" and test_labels == [0, 0, 1, 1]:
-        assert results["metrics_df"].loc["IF", "pr_auc"] > saved["pr_auc_test"]
-    restored = joblib.load(tmp_path / "best_model.joblib")
-    np.testing.assert_allclose(
-        restored.decision_function(data["X_test"]),
-        results["best_detector"].decision_function(data["X_test"]),
-    )
