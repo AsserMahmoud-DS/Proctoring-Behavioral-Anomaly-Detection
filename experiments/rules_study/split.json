@@ -1,0 +1,68 @@
+{
+  "subjects": {
+    "train": [
+      4,
+      5,
+      6,
+      11,
+      13
+    ],
+    "val": [
+      1,
+      9,
+      12,
+      14
+    ],
+    "test": [
+      2,
+      3,
+      7,
+      8,
+      10
+    ]
+  },
+  "files": {
+    "train": [
+      "mixed/11.csv",
+      "mixed/13.csv",
+      "mixed/4.csv",
+      "mixed/5.csv",
+      "mixed/6.csv",
+      "normal/11.csv",
+      "normal/13.csv",
+      "normal/4.csv",
+      "normal/5.csv",
+      "normal/6.csv"
+    ],
+    "val": [
+      "mixed/1/1_1.csv",
+      "mixed/1/1_2.csv",
+      "mixed/1/1_3.csv",
+      "mixed/1/1_4.csv",
+      "mixed/12.csv",
+      "mixed/14.csv",
+      "mixed/9.csv",
+      "normal/1/1_1.csv",
+      "normal/1/1_2.csv",
+      "normal/1/1_3.csv",
+      "normal/1/1_4.csv",
+      "normal/12.csv",
+      "normal/14.csv",
+      "normal/9.csv"
+    ],
+    "test": [
+      "mixed/10/10_1.csv",
+      "mixed/10/10_2.csv",
+      "mixed/2.csv",
+      "mixed/3.csv",
+      "mixed/7.csv",
+      "mixed/8.csv",
+      "normal/10/10_1.csv",
+      "normal/10/10_2.csv",
+      "normal/2.csv",
+      "normal/3.csv",
+      "normal/7.csv",
+      "normal/8.csv"
+    ]
+  }
+}

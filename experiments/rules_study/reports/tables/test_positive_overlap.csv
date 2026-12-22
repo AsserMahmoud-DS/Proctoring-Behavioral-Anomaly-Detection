@@ -1,0 +1,8 @@
+fired,positive_windows,share
+none,45,0.3237
+copy_paste+focus_loss,44,0.3165
+copy_paste+focus_loss+gap,23,0.1655
+copy_paste,13,0.0935
+focus_loss,11,0.0791
+focus_loss+gap,2,0.0144
+copy_paste+gap,1,0.0072

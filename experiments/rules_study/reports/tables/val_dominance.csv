@@ -1,0 +1,4 @@
+rule,recall_alone,positives_caught_only_by_rule,share_of_positives_only_this_rule,delta_recall_when_added,delta_f1_when_added,delta_fpr_when_added
+copy_paste,0.5769,21,0.1615,0.1615,0.0898,0.0280
+focus_loss,0.4308,5,0.0385,0.0385,0.0271,0.0000
+gap,0.1000,1,0.0077,0.0077,-0.0472,0.0400

@@ -1,0 +1,17 @@
+rules,metric,point,ci_low,ci_high
+copy_paste,precision,0.8351,0.7073,0.9545
+copy_paste,recall,0.5827,0.4375,0.7797
+copy_paste,f1,0.6864,0.5743,0.8066
+copy_paste,fpr,0.0411,0.0142,0.0629
+focus_loss,precision,0.9302,0.8621,0.9691
+focus_loss,recall,0.5755,0.4476,0.6815
+focus_loss,f1,0.7111,0.5949,0.7985
+focus_loss,fpr,0.0154,0.0085,0.0227
+gap,precision,0.4483,0.2727,0.5614
+gap,recall,0.1871,0.0303,0.2737
+gap,f1,0.2640,0.0545,0.3451
+gap,fpr,0.0823,0.0187,0.1687
+union,precision,0.6667,0.6074,0.7479
+union,recall,0.6763,0.5333,0.8321
+union,f1,0.6714,0.6087,0.7055
+union,fpr,0.1208,0.0609,0.1937
